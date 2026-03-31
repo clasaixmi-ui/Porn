@@ -1,0 +1,446 @@
+"""
+DTMF Decoder for PMR / Virtual Audio Cable
+--------------------------------------------
+Uses the Goertzel algorithm — same method as the Quansheng UV-K5
+BK4819 hardware decoder and the egzumer/F4HWN firmware approach.
+
+Anti-false-positive checks (matching firmware logic):
+  1. Absolute energy floor         — ignore silence / noise
+  2. Relative dominance per group  — best freq must dominate its group
+  3. Twist check                   — row/col energy ratio within +/-8 dB
+  4. 2nd harmonic rejection        — harmonic must not exceed fundamental
+  5. Stable hold timer             — digit must persist N consecutive frames
+
+Requirements:
+    pip install numpy scipy sounddevice matplotlib
+"""
+
+import numpy as np
+import sounddevice as sd
+import matplotlib.pyplot as plt
+import matplotlib.gridspec as gridspec
+import matplotlib.patches as mpatches
+import matplotlib.animation as animation
+from matplotlib.widgets import Button
+from scipy.signal import spectrogram
+from collections import deque
+import tkinter as tk
+from tkinter import font
+
+# --- DTMF Table --------------------------------------------------------------
+DTMF_ROW = [697, 770, 852, 941]
+DTMF_COL = [1209, 1336, 1477, 1633]
+DTMF_ALL = DTMF_ROW + DTMF_COL
+
+DTMF_MAP = {
+    (697,  1209): '1', (697,  1336): '2', (697,  1477): '3', (697,  1633): 'A',
+    (770,  1209): '4', (770,  1336): '5', (770,  1477): '6', (770,  1633): 'B',
+    (852,  1209): '7', (852,  1336): '8', (852,  1477): '9', (852,  1633): 'C',
+    (941,  1209): '*', (941,  1336): '0', (941,  1477): '#', (941,  1633): 'D',
+}
+
+# --- Tunable Parameters ------------------------------------------------------
+SAMPLE_RATE      = 44100
+BLOCK_SAMPLES    = 102          # ~2.3 ms per Goertzel frame
+BLOCKS_PER_CHUNK = 20           # ~46 ms per detection cycle
+HISTORY_SEC      = 4
+
+# Goertzel validation thresholds (firmware-style)
+ENERGY_FLOOR     = 1e-5         # reject silence
+DOMINANCE_RATIO  = 0.40         # best tone >= 40% of its group
+TWIST_MAX_DB     = 8.0          # max row/col level difference in dB
+HARMONIC_MAX     = 0.65         # 2nd harmonic < 65% of fundamental
+HOLD_FRAMES      = 3            # stable frames before digit registers
+SILENCE_FRAMES   = 2            # silent frames to reset between digits
+
+# --- Globals -----------------------------------------------------------------
+audio_buffer    = deque(maxlen=int(SAMPLE_RATE * HISTORY_SEC))
+decoded_digits  = []
+last_digit      = None
+hold_count      = 0
+silence_count   = SILENCE_FRAMES
+stream          = None
+selected_device = None
+last_energies   = {f: 0.0 for f in DTMF_ALL}
+chunk_buf       = []
+
+# --- Goertzel Algorithm ------------------------------------------------------
+
+def goertzel_batch(samples, freqs, sample_rate):
+    """
+    Compute Goertzel power at each frequency.
+    Returns dict {freq: normalised_power}.
+    """
+    n = len(samples)
+    results = {}
+    for f in freqs:
+        k     = round(n * f / sample_rate)
+        omega = 2.0 * np.pi * k / n
+        coeff = 2.0 * np.cos(omega)
+        s1 = s2 = 0.0
+        for x in samples:
+            s0 = x + coeff * s1 - s2
+            s2 = s1
+            s1 = s0
+        results[f] = (s1**2 + s2**2 - coeff * s1 * s2) / (n * n)
+    return results
+
+# --- DTMF Validation ---------------------------------------------------------
+
+def detect_dtmf_goertzel(samples):
+    """
+    Goertzel + 4-stage firmware-style validation.
+    Returns (row_freq, col_freq) or None.
+    """
+    global last_energies
+
+    harmonics = [f * 2 for f in DTMF_ALL]
+    energies  = goertzel_batch(samples, DTMF_ALL + harmonics, SAMPLE_RATE)
+
+    for f in DTMF_ALL:
+        last_energies[f] = energies[f]
+
+    # 1. Absolute energy floor
+    total = sum(energies[f] for f in DTMF_ALL)
+    if total < ENERGY_FLOOR:
+        return None
+
+    row_e = {f: energies[f] for f in DTMF_ROW}
+    col_e = {f: energies[f] for f in DTMF_COL}
+
+    best_row = max(row_e, key=row_e.get)
+    best_col = max(col_e, key=col_e.get)
+
+    # 2. Dominance check
+    row_total = sum(row_e.values()) + 1e-30
+    col_total = sum(col_e.values()) + 1e-30
+    if row_e[best_row] / row_total < DOMINANCE_RATIO:
+        return None
+    if col_e[best_col] / col_total < DOMINANCE_RATIO:
+        return None
+
+    # 3. Twist check
+    if row_e[best_row] > 0 and col_e[best_col] > 0:
+        twist_db = abs(10 * np.log10(row_e[best_row] / col_e[best_col]))
+        if twist_db > TWIST_MAX_DB:
+            return None
+
+    # 4. 2nd harmonic rejection
+    for f in (best_row, best_col):
+        if energies.get(f * 2, 0) > HARMONIC_MAX * energies[f]:
+            return None
+
+    return (best_row, best_col)
+
+# --- Audio Callback ----------------------------------------------------------
+
+def audio_callback(indata, frames, time_info, status):
+    global last_digit, hold_count, silence_count, chunk_buf
+
+    mono = indata[:, 0].tolist()
+    audio_buffer.extend(indata[:, 0])
+    chunk_buf.extend(mono)
+
+    needed = BLOCK_SAMPLES * BLOCKS_PER_CHUNK
+    if len(chunk_buf) < needed:
+        return
+
+    samples   = np.array(chunk_buf[:needed], dtype=np.float32)
+    chunk_buf = chunk_buf[needed:]
+
+    pair  = detect_dtmf_goertzel(samples)
+    digit = DTMF_MAP.get(pair) if pair else None
+
+    if digit and digit == last_digit:
+        hold_count   += 1
+        silence_count = 0
+        if hold_count == HOLD_FRAMES:
+            decoded_digits.append(digit)
+            print(f"  DTMF >>  {''.join(decoded_digits)}")
+    elif digit is None:
+        silence_count += 1
+        if silence_count >= SILENCE_FRAMES:
+            last_digit = None
+            hold_count = 0
+    else:
+        last_digit    = digit
+        hold_count    = 1
+        silence_count = 0
+
+# --- Device Selector GUI -----------------------------------------------------
+
+def pick_device():
+    global selected_device
+
+    devices       = sd.query_devices()
+    input_devices = [(i, d) for i, d in enumerate(devices) if d['max_input_channels'] > 0]
+    result        = {'device_idx': None}
+
+    root = tk.Tk()
+    root.title("DTMF Decoder - Select Input Device")
+    root.geometry("660x440")
+    root.resizable(False, False)
+    root.configure(bg="#0d1117")
+
+    title_font = font.Font(family="Courier New", size=14, weight="bold")
+    sub_font   = font.Font(family="Courier New", size=10)
+    item_font  = font.Font(family="Courier New", size=10)
+
+    tk.Label(root, text="  DTMF DECODER - Goertzel Edition",
+             fg="#00ff88", bg="#0d1117", font=title_font, pady=12).pack()
+    tk.Label(root, text="Select audio input device (virtual cable / mic):",
+             fg="#8b949e", bg="#0d1117", font=sub_font).pack()
+
+    frame     = tk.Frame(root, bg="#0d1117")
+    frame.pack(fill=tk.BOTH, expand=True, padx=20, pady=10)
+    scrollbar = tk.Scrollbar(frame, bg="#21262d", troughcolor="#0d1117")
+    scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
+
+    listbox = tk.Listbox(
+        frame, font=item_font, bg="#161b22", fg="#c9d1d9",
+        selectbackground="#1f6feb", selectforeground="#ffffff",
+        borderwidth=0, highlightthickness=1, highlightcolor="#30363d",
+        activestyle="none", yscrollcommand=scrollbar.set,
+    )
+    listbox.pack(fill=tk.BOTH, expand=True)
+    scrollbar.config(command=listbox.yview)
+
+    default_idx = 0
+    try:
+        default_name = sd.query_devices(kind='input')['name']
+    except Exception:
+        default_name = ""
+
+    for list_pos, (dev_idx, d) in enumerate(input_devices):
+        label = f"[{dev_idx:2d}]  {d['name']}  ({d['max_input_channels']}ch  @{int(d['default_samplerate'])}Hz)"
+        listbox.insert(tk.END, label)
+        if d['name'] == default_name:
+            default_idx = list_pos
+
+    listbox.selection_set(default_idx)
+    listbox.see(default_idx)
+
+    status_var = tk.StringVar(value="")
+    tk.Label(root, textvariable=status_var, fg="#ff7b72",
+             bg="#0d1117", font=sub_font).pack()
+
+    btn_frame = tk.Frame(root, bg="#0d1117")
+    btn_frame.pack(pady=10)
+
+    def on_start():
+        sel = listbox.curselection()
+        if not sel:
+            status_var.set("  Please select a device first.")
+            return
+        result['device_idx'] = input_devices[sel[0]][0]
+        root.destroy()
+
+    def on_cancel():
+        root.destroy()
+
+    tk.Button(btn_frame, text="  START DECODING  ", command=on_start,
+              bg="#238636", fg="#ffffff", activebackground="#2ea043",
+              font=title_font, relief=tk.FLAT, padx=10, pady=6,
+              cursor="hand2").pack(side=tk.LEFT, padx=8)
+    tk.Button(btn_frame, text="  Cancel  ", command=on_cancel,
+              bg="#21262d", fg="#8b949e", activebackground="#30363d",
+              font=sub_font, relief=tk.FLAT, padx=10, pady=6,
+              cursor="hand2").pack(side=tk.LEFT, padx=8)
+
+    root.mainloop()
+    selected_device = result['device_idx']
+
+# --- Live Plot ---------------------------------------------------------------
+
+def launch_plot():
+    global stream
+
+    fig = plt.figure(figsize=(13, 7), facecolor="#0d1117")
+    fig.canvas.manager.set_window_title("DTMF Decoder - Goertzel Edition")
+
+    gs = gridspec.GridSpec(
+        3, 3, figure=fig,
+        left=0.06, right=0.97, top=0.93, bottom=0.10,
+        hspace=0.55, wspace=0.38
+    )
+
+    ax_spec  = fig.add_subplot(gs[0:2, :2])
+    ax_bar   = fig.add_subplot(gs[0:2, 2])
+    ax_fft   = fig.add_subplot(gs[2, :2])
+    ax_digit = fig.add_subplot(gs[2, 2])
+
+    def style_ax(ax):
+        ax.set_facecolor("#0d1117")
+        for sp in ax.spines.values():
+            sp.set_color("#30363d")
+        ax.tick_params(colors="#8b949e", labelsize=8)
+        ax.xaxis.label.set_color("#8b949e")
+        ax.yaxis.label.set_color("#8b949e")
+
+    for ax in [ax_spec, ax_bar, ax_fft, ax_digit]:
+        style_ax(ax)
+
+    # Spectrogram
+    ax_spec.set_title("Spectrogram", color="#00ff88", fontsize=10, pad=4)
+    ax_spec.set_xlabel("Time (s)")
+    ax_spec.set_ylabel("Frequency (Hz)")
+
+    # Goertzel bar chart
+    bar_colors = ["#ff7b72"] * 4 + ["#79c0ff"] * 4
+    bar_labels = [str(f) for f in DTMF_ALL]
+    bars = ax_bar.bar(range(8), [0] * 8, color=bar_colors, width=0.7, zorder=2)
+    ax_bar.set_xticks(range(8))
+    ax_bar.set_xticklabels(bar_labels, rotation=45, ha='right', fontsize=7)
+    ax_bar.set_ylim(0, 1.05)
+    ax_bar.set_title("Goertzel Energy", color="#f0883e", fontsize=10, pad=4)
+    ax_bar.set_ylabel("Norm. Power")
+    low_p  = mpatches.Patch(color="#ff7b72", label="Row (low)")
+    high_p = mpatches.Patch(color="#79c0ff", label="Col (high)")
+    ax_bar.legend(handles=[low_p, high_p], fontsize=7, facecolor="#161b22",
+                  edgecolor="#30363d", labelcolor="#c9d1d9", loc="upper right")
+
+    # FFT
+    ax_fft.set_title("Live FFT", color="#58a6ff", fontsize=10, pad=4)
+    ax_fft.set_xlabel("Frequency (Hz)")
+    ax_fft.set_ylabel("Magnitude")
+    ax_fft.set_xlim(0, 2200)
+    ax_fft.set_ylim(0, 1.05)
+    for f in DTMF_ROW:
+        ax_fft.axvline(f, color="#ff7b72", alpha=0.3, linewidth=0.8, linestyle="--")
+    for f in DTMF_COL:
+        ax_fft.axvline(f, color="#79c0ff", alpha=0.3, linewidth=0.8, linestyle="--")
+    fft_line, = ax_fft.plot([], [], color="#58a6ff", linewidth=0.9)
+
+    # Digit panel
+    ax_digit.set_title("Decoded DTMF", color="#f0883e", fontsize=10, pad=4)
+    ax_digit.set_xlim(0, 1)
+    ax_digit.set_ylim(0, 1)
+    ax_digit.axis("off")
+    digit_text  = ax_digit.text(0.5, 0.58, "-", ha="center", va="center",
+                                color="#00ff88", fontsize=24,
+                                fontfamily="Courier New", fontweight="bold")
+    count_text  = ax_digit.text(0.5, 0.20, "", ha="center", va="center",
+                                color="#555", fontsize=7, fontfamily="Courier New")
+    status_text = ax_digit.text(0.5, 0.88, "LISTENING", ha="center", va="center",
+                                color="#555", fontsize=8, fontfamily="Courier New")
+
+    # Buttons
+    ax_stop  = fig.add_axes([0.40, 0.01, 0.09, 0.04])
+    ax_clear = fig.add_axes([0.51, 0.01, 0.09, 0.04])
+    btn_stop  = Button(ax_stop,  "Stop",  color="#21262d", hovercolor="#da3633")
+    btn_clear = Button(ax_clear, "Clear", color="#21262d", hovercolor="#388bfd")
+    for btn in [btn_stop, btn_clear]:
+        btn.label.set_color("#c9d1d9")
+        btn.label.set_fontsize(8)
+
+    def on_stop(event):
+        if stream:
+            stream.stop()
+        plt.close("all")
+
+    def on_clear(event):
+        decoded_digits.clear()
+
+    btn_stop.on_clicked(on_stop)
+    btn_clear.on_clicked(on_clear)
+
+    dev_name = sd.query_devices(selected_device)['name']
+    fig.text(0.5, 0.965,
+             f"DTMF Decoder (Goertzel)  |  [{selected_device}] {dev_name}",
+             ha="center", color="#8b949e", fontsize=9)
+
+    def update(frame):
+        buf    = np.array(audio_buffer)
+        needed = BLOCK_SAMPLES * BLOCKS_PER_CHUNK
+        if len(buf) < needed:
+            return
+
+        chunk = buf[-needed:]
+
+        # FFT for visual
+        window = np.hanning(len(chunk))
+        mag    = np.abs(np.fft.rfft(chunk * window))
+        freqs  = np.fft.rfftfreq(len(chunk), d=1.0 / SAMPLE_RATE)
+        mag   /= (mag.max() + 1e-12)
+        mask   = freqs <= 2200
+        fft_line.set_data(freqs[mask], mag[mask])
+
+        pair = detect_dtmf_goertzel(chunk)
+        fft_line.set_color("#00ff88" if pair else "#58a6ff")
+
+        # Goertzel bars
+        e_vals = [last_energies[f] for f in DTMF_ALL]
+        e_max  = max(e_vals) + 1e-30
+        for bar, val in zip(bars, e_vals):
+            bar.set_height(val / e_max)
+
+        # Spectrogram
+        ax_spec.cla()
+        style_ax(ax_spec)
+        ax_spec.set_title("Spectrogram", color="#00ff88", fontsize=10, pad=4)
+        ax_spec.set_xlabel("Time (s)")
+        ax_spec.set_ylabel("Frequency (Hz)")
+        if len(buf) >= 512:
+            f_s, t_s, Sxx = spectrogram(buf, fs=SAMPLE_RATE,
+                                         nperseg=512, noverlap=400)
+            fmask  = f_s <= 2200
+            Sxx_db = 10 * np.log10(Sxx[fmask] + 1e-12)
+            ax_spec.pcolormesh(t_s, f_s[fmask], Sxx_db, shading="gouraud",
+                               cmap="plasma", vmin=-80, vmax=0)
+            for lf in DTMF_ROW:
+                ax_spec.axhline(lf, color="#ff7b72", lw=0.5, alpha=0.5, ls=":")
+            for hf in DTMF_COL:
+                ax_spec.axhline(hf, color="#79c0ff", lw=0.5, alpha=0.5, ls=":")
+
+        # Digit display
+        s       = "".join(decoded_digits)
+        display = s[-10:] if len(s) > 10 else s
+        digit_text.set_text(display or "-")
+        count_text.set_text(f"{len(s)} digit(s) decoded")
+
+        if pair:
+            d = DTMF_MAP.get(pair, "?")
+            status_text.set_text(f"ACTIVE: {d}  [{pair[0]}+{pair[1]} Hz]")
+            status_text.set_color("#00ff88")
+        else:
+            status_text.set_text("LISTENING")
+            status_text.set_color("#555555")
+
+        return fft_line, digit_text
+
+    ani = animation.FuncAnimation(fig, update, interval=80,
+                                  blit=False, cache_frame_data=False)
+
+    stream = sd.InputStream(
+        device=selected_device,
+        channels=1,
+        samplerate=SAMPLE_RATE,
+        blocksize=BLOCK_SAMPLES,
+        callback=audio_callback,
+    )
+    stream.start()
+    dev = sd.query_devices(selected_device)
+    print(f"\n[DTMF] Goertzel decoder on [{selected_device}] {dev['name']}")
+    print(f"[DTMF] Frame: {BLOCK_SAMPLES} x {BLOCKS_PER_CHUNK}"
+          f" = {BLOCK_SAMPLES * BLOCKS_PER_CHUNK / SAMPLE_RATE * 1000:.0f} ms per detection")
+    print("[DTMF] Anti-FP: floor | dominance | twist | harmonic | hold\n")
+
+    plt.show()
+
+    if stream and stream.active:
+        stream.stop()
+        stream.close()
+
+# --- Entry Point -------------------------------------------------------------
+
+if __name__ == "__main__":
+    print("=" * 57)
+    print("  DTMF Decoder - Goertzel / Quansheng-style anti-FP")
+    print("=" * 57)
+
+    pick_device()
+
+    if selected_device is None:
+        print("[Cancelled] No device selected.")
+    else:
+        launch_plot()
